@@ -27,6 +27,10 @@ export const NonEmptyStringFlag = (name: string) =>
 export const CourseId = Argument.string("course-id").pipe(
   Argument.withDescription("Course ID shown by `courses list` or `assignments list`."),
 );
+export const RequiredAttachmentFiles = Argument.path("file", { pathType: "file", mustExist: true }).pipe(
+  Argument.withDescription("Local attachment file to upload."),
+  Argument.variadic({ min: 1 }),
+);
 export const TaskId = Argument.string("task-id").pipe(
   Argument.withDescription("Lab task ID resolved by `assignments labs task`."),
 );

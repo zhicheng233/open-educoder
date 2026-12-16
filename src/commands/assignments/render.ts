@@ -1,3 +1,4 @@
+import { commandId } from "../../services/features/shared.js";
 import {
   array,
   formatValue,
@@ -70,7 +71,11 @@ export const renderCommonAssignments = (courseId: string, view: unknown) => {
     "",
     renderListedCount(rows.length, "common assignment"),
     "",
-    commands([`open-educoder a c info <assignment-id>`, `open-educoder a c work ${courseId} <assignment-id>`]),
+    commands([
+      `open-educoder a c info <assignment-id>`,
+      `open-educoder a c work ${courseId} <assignment-id>`,
+      `open-educoder attachments list ${commandId(courseId, "COURSE_ID")} ASSIGNMENT_ID --source common`,
+    ]),
   ].join("\n");
 };
 
@@ -103,7 +108,9 @@ export const renderLabAssignments = (courseId: string, view: unknown) => {
     "",
     renderListedCount(rows.length, "lab assignment"),
     "",
+    "Listing assignment attachments does not start a lab. Running assignments labs task may start the lab; ask for confirmation first.",
     commands([
+      `open-educoder attachments list ${commandId(courseId, "COURSE_ID")} ASSIGNMENT_ID --source lab`,
       `open-educoder a b challenges ${courseId} <assignment-id>`,
       `open-educoder a b task ${courseId} <assignment-id>`,
       `open-educoder a b learning ${courseId} <assignment-id>`,
@@ -155,6 +162,13 @@ export const renderLabTask = (view: unknown) => {
   const homeworkId = text(resolved["homeworkId"], "<assignment-id>");
   const challengeIndex = text(resolved["challengeIndex"]);
   const challengeFlag = challengeIndex === "-" ? "" : ` --challenge-index ${challengeIndex}`;
+  const attachmentCourseId = commandId(
+    typeof resolved["courseId"] === "string" ? resolved["courseId"] : "",
+    "COURSE_ID",
+  );
+  const attachmentHomeworkId = commandId(String(resolved["homeworkId"] ?? ""), "ASSIGNMENT_ID");
+  const taskId = resolved["taskId"];
+  const taskFlag = typeof taskId === "string" && taskId !== "" ? ` --task-id ${commandId(taskId, "TASK_ID")}` : "";
 
   return [
     "LAB TASK",
@@ -170,6 +184,7 @@ export const renderLabTask = (view: unknown) => {
     ]),
     "",
     commands([
+      `open-educoder attachments list ${attachmentCourseId} ${attachmentHomeworkId} --source lab${taskFlag}`,
       `open-educoder a b repository ${courseId} ${homeworkId}`,
       `open-educoder a b learning ${courseId} ${homeworkId}${challengeFlag}`,
       `open-educoder a b content ${courseId} ${homeworkId} ${repositoryPath}${challengeFlag}`,

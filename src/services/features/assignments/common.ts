@@ -1,13 +1,21 @@
 import { Buffer } from "node:buffer";
 import { createDecipheriv, createHash, createHmac, randomUUID } from "node:crypto";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { Context, Effect, FileSystem, Layer } from "effect";
-import { HttpBody, HttpClient, HttpClientResponse } from "effect/unstable/http";
+import { HttpBody, HttpClient, HttpClientError, HttpClientResponse } from "effect/unstable/http";
 
 import { AppContext } from "../../context/index.js";
-import { EducoderApi } from "../../educoder-api/index.js";
-import { type EducoderApiResponse, type FeatureWorkflow } from "../shared.js";
+import { EducoderApi, EducoderApiSchemaError } from "../../educoder-api/index.js";
+import {
+  type EducoderApiResponse,
+  type FeatureWorkflow,
+  canSubmitHomework,
+  commandId,
+  matchesHomework,
+  validTarget,
+} from "../shared.js";
 import {
   AssignmentInputError,
   type AssignmentSortBy,
@@ -50,13 +58,13 @@ type AttachmentUploadToken = {
 };
 
 type AttachmentUploadRaw = {
-  readonly status: number;
-  readonly message: string;
-  readonly url: string;
+  readonly status?: number;
+  readonly message?: string;
+  readonly url?: string;
   readonly id: string;
   readonly content_type: string;
   readonly filename: string;
-  readonly saved_file_path: string;
+  readonly saved_file_path?: string;
 };
 
 type OssQueryEntry = readonly [key: string, value?: string | undefined];
@@ -118,12 +126,11 @@ const decryptAttachmentToken = (encrypted: string) =>
         "utf8",
       );
 
-      return parseAttachmentUploadToken(JSON.parse(plaintext));
+      const token = parseAttachmentUploadToken(JSON.parse(plaintext));
+      makeEndpointUrl(token);
+      return token;
     },
-    catch: (error) =>
-      new AssignmentInputError({
-        message: `Failed to decrypt attachment upload token: ${error instanceof Error ? error.message : String(error)}`,
-      }),
+    catch: () => new AssignmentInputError({ message: "上传令牌解密或解析失败。" }),
   });
 
 const makeDiskDirectory = (date = new Date()) =>
@@ -247,6 +254,10 @@ const makeOssHeaders = (input: {
 
 const makeMimeType = (fileName: string) => {
   switch (path.extname(fileName).toLowerCase()) {
+    case ".pptx":
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    case ".ppt":
+      return "application/vnd.ms-powerpoint";
     case ".doc":
       return "application/msword";
     case ".docx":
@@ -309,7 +320,7 @@ const parseUploadId = (xml: string) =>
   Effect.try({
     try: () => {
       const match = /<UploadId>([^<]+)<\/UploadId>/.exec(xml);
-      const uploadId = match?.[1];
+      const uploadId = match?.[1]?.trim();
 
       if (uploadId === undefined || uploadId.length === 0) {
         throw new Error("UploadId is missing.");
@@ -317,17 +328,8 @@ const parseUploadId = (xml: string) =>
 
       return uploadId;
     },
-    catch: (error) =>
-      new AssignmentInputError({
-        message: `Failed to read OSS multipart upload id: ${error instanceof Error ? error.message : String(error)}`,
-      }),
+    catch: () => new AssignmentInputError({ message: "初始化分片上传失败，缺少 UploadId。" }),
   });
-
-const redactOssErrorBody = (text: string) =>
-  text
-    .replace(/(x-oss-security-token:)[^\n<]+/gi, "$1<redacted>")
-    .replace(/(<StringToSignBytes>)[^<]+(<\/StringToSignBytes>)/gi, "$1<redacted>$2")
-    .slice(0, 4_000);
 
 const readResponseText = (response: HttpClientResponse.HttpClientResponse) =>
   response.text.pipe(
@@ -336,7 +338,7 @@ const readResponseText = (response: HttpClientResponse.HttpClientResponse) =>
         ? Effect.succeed(text)
         : Effect.fail(
             new AssignmentInputError({
-              message: `OSS request failed: ${response.status} ${response.request.method} ${response.request.url}\n${redactOssErrorBody(text)}`,
+              message: `OSS HTTP ${response.status} ${response.request.method}`,
             }),
           ),
     ),
@@ -372,29 +374,49 @@ const parseAttachmentUploadResponse = (text: string) =>
         throw new Error("Expected attachment callback response to be an object.");
       }
 
+      const status = readNumberField(value, "status");
+      if (status !== 0) throw new AssignmentInputError({ message: `附件回调未确认成功（状态 ${status}）。` });
+      const id = readStringField(value, "id").trim();
+      if (!id || /[\p{Cc}\p{Bidi_Control}]|:\/\/|[?&]/u.test(id))
+        throw new AssignmentInputError({ message: "附件回调 ID 无效。" });
       return {
-        status: readNumberField(value, "status"),
+        status,
         message: readStringField(value, "message"),
         url: readStringField(value, "url"),
-        id: readStringField(value, "id"),
+        id,
         content_type: readStringField(value, "content_type"),
         filename: readStringField(value, "filename"),
         saved_file_path: readStringField(value, "saved_file_path"),
       } satisfies AttachmentUploadRaw;
     },
     catch: (error) =>
-      new AssignmentInputError({
-        message: `Failed to decode attachment upload response: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      }),
+      error instanceof AssignmentInputError
+        ? error
+        : new AssignmentInputError({ message: "附件回调数据不完整或格式错误。" }),
   });
+
+const parseDirectAttachment = (value: unknown, file: File) => {
+  if (!isRecord(value)) return failInput("直传响应格式错误。");
+  const { status, id } = value;
+  if (status !== undefined && status !== 0) {
+    return failInput(typeof status === "number" ? `直传失败（状态 ${status}）。` : "直传状态无效。");
+  }
+  const attachmentId = typeof id === "string" ? id.trim() : Number.isSafeInteger(id) ? String(id) : "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(attachmentId) || /^0+$/.test(attachmentId))
+    return failInput("直传附件 ID 无效。");
+  return Effect.succeed({
+    id: attachmentId,
+    filename: file.name,
+    content_type: file.type,
+    ...(typeof value["url"] === "string" ? { url: value["url"] } : {}),
+  } satisfies AttachmentUploadRaw);
+};
 
 const splitFileParts = (bytes: Uint8Array) => {
   const parts: Array<Uint8Array> = [];
 
   for (let offset = 0; offset < bytes.length; offset += AttachmentPartSize) {
-    parts.push(bytes.slice(offset, offset + AttachmentPartSize));
+    parts.push(bytes.subarray(offset, offset + AttachmentPartSize));
   }
 
   return parts;
@@ -487,7 +509,7 @@ const formatInfoResponse = (value: CommonHomeworkInfoRaw) => {
       ...formatBaseAssignment(value),
       workId: value.work_id ?? null,
       workStatus: value.work_statuses == null ? null : formatLabels(value.work_statuses),
-      canSubmit: value.can_submit ?? null,
+      canSubmit: canSubmitHomework(value),
       answerPublic: value.answer_public ?? null,
       viewAnswer: value.view_answer ?? null,
       description: value.description ?? null,
@@ -552,6 +574,59 @@ const formatUploadedAttachment = (value: AttachmentUploadRaw) => ({
   contentType: value.content_type,
   url: value.url,
   savedFilePath: value.saved_file_path,
+});
+
+const formatSubmitMessage = (value: unknown, privateValues: readonly string[]): string => {
+  if (typeof value !== "string") return "";
+  let text = stripVTControlCharacters(value).trim();
+  if (!text || /<\/?[a-z][^>]*>|[{}]/i.test(text)) return "";
+  text = text
+    .replace(/(?:https?:\/\/|[a-z]:[\\/]|[\\/])[^\s，。；]+/gi, "[已隐藏]")
+    .replace(
+      /(?:authorization|cookie|token|password|secret|signature|zzud|密码|签名)\s*[:=：][\s\S]*|bearer\s+\S+/gi,
+      "[已隐藏]",
+    );
+  for (const field of privateValues) {
+    if (field) text = text.replaceAll(field, "[已隐藏]");
+  }
+  text = text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").replace(/[\w.+-]{1,64}@[\w.-]+|[\w-]{24,}|\d{5,}/g, "[已隐藏]");
+  return `服务器提示：「${text.length > 240 ? `${text.slice(0, 240)}…` : text}」。`;
+};
+
+const submitFailureMessage = Effect.fn("features.assignments.common.submitFailureMessage")(function* (
+  error: unknown,
+  privateValues: readonly string[],
+) {
+  if (HttpClientError.isHttpClientError(error)) {
+    const response = error.response;
+    if (response) {
+      const status = response.status;
+      const body = status >= 400 ? yield* response.json.pipe(Effect.orElseSucceed(() => null)) : null;
+      const hint = isRecord(body) ? formatSubmitMessage(body["message"], privateValues) : "";
+      if (status >= 400 && status < 500 && status !== 408) return `提交被拒（HTTP ${status}）。${hint}`;
+      return `提交结果未知（HTTP ${status}，未收到可确认的提交响应）。${hint}`;
+    }
+    if (error.reason._tag === "TransportError") return "提交结果未知（网络连接失败或中断）。";
+    return "提交请求构造失败，请检查站点地址和提交参数。";
+  }
+  if (error instanceof EducoderApiSchemaError) {
+    const { status, body } = error.rawResponse;
+    let data: unknown;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      return `提交结果未知（HTTP ${status}，响应不是有效 JSON）。`;
+    }
+    if (!isRecord(data) || !Number.isSafeInteger(data["status"]))
+      return `提交结果未知（HTTP ${status}，status 缺失或无效）。`;
+    if (data["status"] !== 0)
+      return `提交被拒（HTTP ${status}，业务状态 ${data["status"]}）。${formatSubmitMessage(data["message"], privateValues)}`;
+    const workId = data["work_id"];
+    if (typeof workId !== "number" || !Number.isSafeInteger(workId) || workId < 1)
+      return `提交结果未知（HTTP ${status}，work_id 缺失或无效）。`;
+    return `提交结果未知（HTTP ${status}，响应结构不符，message 缺失或无效）。`;
+  }
+  return "提交结果未知，请检查本地配置及客户端错误。";
 });
 
 const formatSubmitResponse = (value: CommonHomeworkSubmitRaw) => {
@@ -972,10 +1047,10 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
           }),
           body: HttpBody.uint8Array(bytes, contentType),
         });
-        const ok = yield* HttpClientResponse.filterStatusOk(response);
-        const etag = readResponseHeader(ok, "etag");
+        yield* readResponseText(response);
+        const etag = readResponseHeader(response, "etag")?.trim();
 
-        if (etag === undefined || etag.length === 0) {
+        if (!etag) {
           return yield* failInput("OSS multipart upload did not return an ETag.");
         }
 
@@ -1021,29 +1096,65 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
         },
       );
 
+      const stage = (name: string) =>
+        Effect.mapError(
+          (error: unknown) =>
+            new AssignmentInputError({
+              message: `${name}失败。${error instanceof AssignmentInputError ? error.message : "请检查网络、权限或文件。"}`,
+            }),
+        );
+
+      const uploadDirect = Effect.fn("features.assignments.common.attachments.uploadDirect")(function* (file: File) {
+        const response = yield* educoder.uploadAttachment(file).pipe(stage("直传附件"));
+        if (response.status < 200 || response.status >= 300) {
+          return yield* failInput(`直传附件失败（HTTP ${response.status}）。`);
+        }
+        const value = yield* response.json.pipe(
+          Effect.mapError(() => new AssignmentInputError({ message: "直传响应格式错误。" })),
+        );
+        return yield* parseDirectAttachment(value, file);
+      });
+
       const uploadAttachment = Effect.fn("features.assignments.common.attachments.upload")(function* (
         filePath: string,
         login: string,
       ) {
         const fileName = path.basename(filePath);
-        const bytes = yield* fs.readFile(filePath);
+        const bytes = yield* fs.readFile(filePath).pipe(stage("读取文件"));
 
         if (bytes.length === 0) {
-          return yield* failInput(`Attachment file is empty: ${filePath}`);
+          return yield* failInput("读取失败：文件为空。");
         }
 
-        const tokenResponse = yield* educoder.Bucket.getAttachmentToken({
-          query: {
-            zzud: login,
-          },
-        });
-        const token = yield* decryptAttachmentToken(tokenResponse.data);
         const contentType = makeMimeType(fileName);
+        const tokenResponse = yield* educoder.Bucket.getAttachmentToken({ query: { zzud: login } }).pipe(
+          Effect.catch((error) => {
+            if (!HttpClientError.isHttpClientError(error))
+              return failInput("获取上传令牌失败，请检查响应格式或本地配置。");
+            const status = error.response?.status;
+            if (status === 404) return Effect.succeed("direct" as const);
+            return failInput(
+              status === undefined ? "获取上传令牌失败，请检查网络连接。" : `获取上传令牌失败（HTTP ${status}）。`,
+            );
+          }),
+        );
+        if (tokenResponse === "direct") {
+          const data =
+            bytes.buffer instanceof ArrayBuffer
+              ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+              : new Uint8Array(bytes);
+          return yield* uploadDirect(new File([data], fileName, { type: contentType }));
+        }
+        if (tokenResponse.status !== 0 || !tokenResponse.data.trim())
+          return yield* failInput(`获取上传令牌失败（状态 ${tokenResponse.status}）。`);
+        const token = yield* decryptAttachmentToken(tokenResponse.data);
         const diskDirectory = makeDiskDirectory();
         const objectKey = makeObjectKey(fileName, diskDirectory);
-        const uploadId = yield* initiateMultipartUpload(token, objectKey);
+        const uploadId = yield* initiateMultipartUpload(token, objectKey).pipe(stage("初始化上传"));
         const parts = yield* Effect.forEach(splitFileParts(bytes), (part, index) =>
-          uploadMultipartPart(token, objectKey, uploadId, index + 1, part, contentType),
+          uploadMultipartPart(token, objectKey, uploadId, index + 1, part, contentType).pipe(
+            stage(`上传分片 ${index + 1}`),
+          ),
         );
         const attachment = yield* completeMultipartUpload(
           token,
@@ -1053,9 +1164,33 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
           login,
           fileName,
           diskDirectory,
-        );
+        ).pipe(stage("完成上传及回调"));
 
         return attachment;
+      });
+
+      const uploadFiles = Effect.fn("features.assignments.common.attachments.uploadFiles")(function* (
+        files: readonly string[],
+        login: string,
+      ) {
+        const uploaded: AttachmentUploadRaw[] = [];
+        const fileError = (index: number, reason: string) =>
+          new AssignmentInputError({
+            message: `文件 #${index + 1}：${reason} 已上传 ID：${uploaded.map((item) => item.id).join(", ") || "无"}。`,
+          });
+        for (const [index, file] of files.entries()) {
+          const stat = yield* fs
+            .stat(file)
+            .pipe(Effect.mapError(() => fileError(index, "预检失败，请检查路径及权限。")));
+          if (stat.type !== "File" || stat.size === 0n)
+            return yield* fileError(index, "预检失败，请提供非空普通文件。");
+        }
+        for (const [index, file] of files.entries()) {
+          uploaded.push(
+            yield* uploadAttachment(file, login).pipe(Effect.mapError((error) => fileError(index, error.message))),
+          );
+        }
+        return uploaded;
       });
 
       const list: CommonAssignmentFeatureShape["list"] = Effect.fn("features.assignments.common.list")(
@@ -1307,27 +1442,50 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
 
       const uploadAttachments: CommonAssignmentFeatureShape["uploadAttachments"] = Effect.fn(
         "features.assignments.common.uploadAttachments",
-      )(function* (input) {
-        const login = yield* resolveLogin();
-        const attachments = yield* Effect.forEach(input.files, (file) => uploadAttachment(file, login), {
-          concurrency: 1,
-        });
-        const result = {
-          attachments,
-        };
+      )(
+        function* (input) {
+          if (!input.files.length) return yield* failInput("请至少提供一个本地文件。");
+          const login = yield* resolveLogin().pipe(stage("读取账号"));
+          const attachments = yield* uploadFiles(input.files, login);
+          const result = {
+            attachments,
+          };
 
-        return {
-          raw: result,
-          view: formatAttachmentUploadResponse(result),
-        };
-      });
+          return {
+            raw: result,
+            view: formatAttachmentUploadResponse(result),
+          };
+        },
+        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      );
 
       const submit: CommonAssignmentFeatureShape["submit"] = Effect.fn("features.assignments.common.submit")(
         function* (input) {
-          const login = yield* resolveLogin();
-          const uploads = yield* Effect.forEach(input.files, (file) => uploadAttachment(file, login), {
-            concurrency: 1,
-          });
+          const { courseId, homeworkId } = input;
+          if (!validTarget(courseId, homeworkId)) return yield* failInput("请核对课程和作业 ID。");
+          if (!input.description.trim() || input.description.length > 65535)
+            return yield* failInput("请用 --description 提供非空的作业简介，最多 65535 个字符。");
+          const check = `请先查状态：open-educoder assignments common work ${commandId(courseId, "COURSE_ID")} ${homeworkId}`;
+          const { raw: info } = yield* getInfo({ homeworkId }).pipe(stage("读取作业详情"));
+          if (!matchesHomework(courseId, homeworkId, info)) return yield* failInput("课程或作业 ID 不匹配。");
+          if (info.can_submit === false) return yield* failInput(`当前不可提交。${check}`);
+          if (canSubmitHomework(info) === false)
+            return yield* failInput("作业详情显示剩余提交次数为 0，未上传或提交。请联系指导老师或平台管理员。");
+          if (info.must_file && !input.files.length)
+            return yield* failInput("必须上传相关附件，请在 submit 后提供本地文件路径。");
+          const user = yield* ctx.user.pipe(stage("读取账号"));
+          const { login } = user;
+          const uploads = yield* uploadFiles(input.files, login);
+          const ids = uploads.map((item) => item.id);
+          const verify = `已上传 ID：${ids.join(", ") || "无"}。请勿自动重发。${check}`;
+          const privateValues = [
+            ...input.files.map((file) => path.parse(file).name),
+            input.description.trim(),
+            login,
+            user.real_name,
+            user.username,
+            ctx.account,
+          ];
           const raw = yield* educoder.HomeworkCommon.submitStudentWork({
             params: {
               homeworkId: input.homeworkId,
@@ -1339,10 +1497,22 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
               coursesId: input.courseId,
               commonHomeworkId: input.homeworkId,
               description: input.description,
-              attachment_ids: uploads.map((attachment) => attachment.id),
+              attachment_ids: ids,
               type: input.type,
             },
-          });
+          }).pipe(
+            Effect.catch((error) =>
+              submitFailureMessage(error, privateValues).pipe(
+                Effect.flatMap((message) => failInput(`${message}${verify}`)),
+              ),
+            ),
+          );
+          if (raw.status !== 0)
+            return yield* failInput(
+              `提交被拒（业务状态 ${raw.status}）。${formatSubmitMessage(raw.message, privateValues)}${verify}`,
+            );
+          if (!Number.isSafeInteger(raw.work_id) || raw.work_id < 1)
+            return yield* failInput(`提交结果未知，work_id 无效。${verify}`);
           const result = {
             attachments: uploads,
             submit: raw,
@@ -1353,6 +1523,7 @@ export class CommonAssignmentFeature extends Context.Service<CommonAssignmentFea
             view: formatSubmitResponse(result),
           };
         },
+        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       );
 
       const getStudentWork: CommonAssignmentFeatureShape["getStudentWork"] = Effect.fn(

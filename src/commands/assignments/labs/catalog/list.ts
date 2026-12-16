@@ -30,7 +30,10 @@ export const List = Command.make(
       Flag.withDescription("Sort direction."),
       Flag.optional,
     ),
-    json: Flag.boolean("json").pipe(Flag.withDescription("Print the raw lab assignment list as JSON.")),
+    json: Flag.boolean("json").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Print the raw lab assignment list as JSON."),
+    ),
   },
   Effect.fn("assignments.labs.list")(function* (input) {
     const labAssignmentFeature = yield* LabAssignmentFeature;

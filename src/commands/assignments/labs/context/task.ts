@@ -19,7 +19,10 @@ const TaskConfig = {
   homeworkId: AssignmentIdArgument,
   challengeIndex: ChallengeIndex,
   challengeId: ChallengeId,
-  json: Flag.boolean("json").pipe(Flag.withDescription("Print the raw resolved task response as JSON.")),
+  json: Flag.boolean("json").pipe(
+    Flag.withDefault(false),
+    Flag.withDescription("Print the raw resolved task response as JSON."),
+  ),
 };
 
 const runTask = Effect.fn("assignments.labs.task")(function* (input: TaskCommandInput) {

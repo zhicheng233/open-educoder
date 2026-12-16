@@ -27,19 +27,35 @@ const makePcAuthorization = (cookies: Cookies.Cookies) => {
   return authorization === null || authorization === "" ? "logout" : authorization;
 };
 
-export const makeEducoderHeaders = (method: string, cookies: Cookies.Cookies = Cookies.empty) => {
+export const resolveEducoderSite = (baseUrl?: string | URL): URL => {
+  try {
+    if (baseUrl !== undefined) {
+      const url = new URL(baseUrl);
+      if ((url.protocol === "http:" || url.protocol === "https:") && url.origin !== "https://data.educoder.net") {
+        return new URL(url.origin);
+      }
+    }
+  } catch {}
+
+  return new URL("https://www.educoder.net");
+};
+
+export const makeEducoderHeaders = (method: string, cookies: Cookies.Cookies, site: URL) => {
   const timestamp = Date.now().toString();
 
   return {
     Accept: "application/json",
-    Origin: "https://www.educoder.net",
+    Origin: site.origin,
     "X-EDU-Type": "pc",
     "X-EDU-Timestamp": timestamp,
     "X-EDU-Signature": makeEduSignature(method, timestamp),
     "Pc-Authorization": makePcAuthorization(cookies),
-    "X-Original-Protocol": "https:",
-    "X-Original-Host": "www.educoder.net",
-    "X-Original-Origin": "https://www.educoder.net",
+    "X-Original-Protocol": site.protocol,
+    "X-Original-Host": site.host,
+    "X-Original-Origin": site.origin,
+    ...(site.origin !== "https://www.educoder.net" && method.toUpperCase() === "POST"
+      ? { _method: "POST", "X-HTTP-Method-Override": "POST" }
+      : {}),
     "X-Request-Id": randomUUID(),
   };
 };

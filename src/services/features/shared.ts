@@ -31,3 +31,15 @@ export type FeatureWorkflowWithoutInput<Raw, View, Error = unknown> = () => Effe
   FeatureResult<Raw, View>,
   Error
 >;
+
+export const commandId = (id: string, placeholder: string) =>
+  /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(id) ? id : placeholder;
+
+export const validTarget = (courseId: string, targetId: string) =>
+  courseId.trim() !== "" && /^\d+$/.test(targetId) && Number.isSafeInteger(Number(targetId)) && Number(targetId) > 0;
+
+export const matchesHomework = (courseId: string, targetId: string, raw: { homework_id: number; course_id: number }) =>
+  raw.homework_id === Number(targetId) && (!/^\d+$/.test(courseId) || raw.course_id === Number(courseId));
+
+export const canSubmitHomework = (detail: EducoderApiResponse<"HomeworkCommon", "info">) =>
+  detail.can_submit === true && detail.submit_size === 0 ? false : (detail.can_submit ?? null);

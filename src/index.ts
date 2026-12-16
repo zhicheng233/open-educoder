@@ -12,6 +12,7 @@ import { ProxyAgent } from "proxy-agent";
 import meta from "../package.json" with { type: "json" };
 import { Accounts } from "./commands/accounts.js";
 import { Assignments } from "./commands/assignments/index.js";
+import { Attachments } from "./commands/attachments.js";
 import { Courses } from "./commands/courses.js";
 import { Exams } from "./commands/exams.js";
 import { Problems } from "./commands/problems.js";
@@ -43,7 +44,7 @@ const OpenEducoder = Command.make("open-educoder").pipe(
       Flag.withDefault(false),
     ),
   }),
-  Command.withSubcommands([Accounts, Courses, Assignments, Exams, Problems]),
+  Command.withSubcommands([Accounts, Courses, Assignments, Attachments, Exams, Problems]),
   Command.provide(({ url, account, config, otel }) =>
     Layer.unwrap(
       Effect.gen(function* () {

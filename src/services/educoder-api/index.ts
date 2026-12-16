@@ -3,7 +3,7 @@ import { Cookies, HttpClient, HttpClientRequest, type HttpClientResponse } from 
 import { HttpApiClient } from "effect/unstable/httpapi";
 
 import { AppConfig, type AppConfigState } from "../config/index.js";
-import { makeEducoderHeaders } from "./headers.js";
+import { makeEducoderHeaders, resolveEducoderSite } from "./headers.js";
 import { Interfaces } from "./interfaces/index.js";
 
 export interface EducoderApiConfig {
@@ -118,6 +118,7 @@ export class EducoderApi extends Context.Service<EducoderApi>()("open-educoder/s
       const appConfig = yield* AppConfig;
       const httpClient = yield* HttpClient.HttpClient;
       const cookiesRef = yield* Ref.make(config.account[account]?.cookies ?? Cookies.empty);
+      const site = resolveEducoderSite(baseUrl);
       const refreshStoredCookies = (responseCookies: Cookies.Cookies) =>
         Cookies.isEmpty(responseCookies)
           ? Effect.void
@@ -135,17 +136,29 @@ export class EducoderApi extends Context.Service<EducoderApi>()("open-educoder/s
         HttpClient.mapRequestEffect((request) =>
           Ref.get(cookiesRef).pipe(
             Effect.map((cookies) =>
-              HttpClientRequest.setHeaders(request, makeEducoderHeaders(request.method, cookies)),
+              HttpClientRequest.setHeaders(request, makeEducoderHeaders(request.method, cookies, site)),
             ),
           ),
         ),
       );
 
-      return yield* HttpApiClient.makeWith(Interfaces, {
+      const api = yield* HttpApiClient.makeWith(Interfaces, {
         baseUrl,
         httpClient: educoderHttpClient,
         transformResponse: transformSchemaError,
       });
+
+      const uploadAttachment = (file: File) => {
+        const form = new FormData();
+        form.append("file", file);
+        const request = HttpClientRequest.post("/api/attachments.json").pipe(
+          HttpClientRequest.prependUrl(baseUrl?.toString() ?? ""),
+          HttpClientRequest.bodyFormData(form),
+        );
+        return educoderHttpClient.execute(request);
+      };
+
+      return { ...api, uploadAttachment };
     }),
 }) {
   public static readonly layer = (config: EducoderApiConfig) => Layer.effect(EducoderApi, EducoderApi.make(config));

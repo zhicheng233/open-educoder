@@ -37,7 +37,10 @@ export const List = Command.make(
       Flag.withDescription("Sort direction."),
       Flag.optional,
     ),
-    json: Flag.boolean("json").pipe(Flag.withDescription("Print raw common/lab responses as JSON.")),
+    json: Flag.boolean("json").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Print raw common/lab responses as JSON."),
+    ),
   },
   Effect.fn("assignments.list")(function* (input) {
     const commonFeature = yield* CommonAssignmentFeature;
