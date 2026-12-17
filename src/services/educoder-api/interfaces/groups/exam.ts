@@ -180,6 +180,18 @@ Sample: GET /api/exercises/198085/start.json
   "ques_status": 0,
   "question_choices": ["<QuestionChoice>"]
 }
+
+Sample: GET /api/exercises/42/start.json
+{
+  "question_num": 1,
+  "question_id": 801,
+  "question_title": "<program prompt>",
+  "question_score": "10.0",
+  "question_type": 8,
+  "multi_count": 1,
+  "code": "ZihA4paBQCk7",
+  "user_answer": []
+}
 */
 const ExerciseQuestion = Schema.Struct({
   question_num: Schema.Int,
@@ -193,6 +205,7 @@ const ExerciseQuestion = Schema.Struct({
   no_space: Schema.optionalKey(Schema.NullishOr(Schema.Boolean)),
   downcase: Schema.optionalKey(Schema.NullishOr(Schema.Boolean)),
   multi_count: Schema.optionalKey(Schema.NullishOr(Schema.Int)),
+  code: Schema.optionalKey(Schema.NullishOr(Schema.String)),
   standard_answers: Schema.optionalKey(Schema.NullishOr(Schema.Array(StandardAnswer))),
   user_answer: Schema.optionalKey(Schema.NullishOr(Schema.Array(UserAnswer))),
   ques_status: Schema.optionalKey(Schema.NullishOr(Schema.Int)),
@@ -246,7 +259,7 @@ Error sample (no permission):
   "message": "您没有权限进入"
 }
 */
-const ExerciseStartResponse = Schema.Struct({
+export const ExerciseStartResponse = Schema.Struct({
   status: Schema.optionalKey(Schema.NullishOr(Schema.Int)),
   message: Schema.optionalKey(Schema.NullishOr(Schema.String)),
   left_banner_id: Schema.optionalKey(Schema.NullishOr(Schema.Int)),

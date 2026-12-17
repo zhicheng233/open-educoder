@@ -9,7 +9,7 @@ This tool is for accounts and courses you can already access normally. It keeps 
 - List common and lab assignments with copyable next commands.
 - Inspect common assignment details, work status, drafts, members, comments, settings, and redo logs.
 - Work with lab challenges, learning content, repository files, evaluation/status checks, runtime logs, and SSH.
-- List exams, start attempts, show questions, save answers, and submit.
+- Inspect exam snapshots and draft program blanks offline. Separate online commands start attempts, save ordinary answers, and submit exams.
 - Browse online judge problems, filter by source, start attempts, read statements, debug, and submit code.
 
 ## Install And Launch
@@ -44,7 +44,7 @@ Most commands take IDs that are returned by earlier commands:
 | `sec-key`                          | lab evaluation responses                                                                                      |
 | `commit-id`                        | lab save, commit, or snapshot evaluation responses                                                            |
 | `exam-id`                          | `open-educoder exams list COURSE_ID`                                                                          |
-| `question-id`, `choice-id`, blanks | `open-educoder exams show COURSE_ID EXAM_ID --with-choice-content`                                            |
+| `question-id`, `choice-id`, blanks | `open-educoder exams show COURSE_ID EXAM_ID --snapshot FILE --with-choice-content`                            |
 | problem `identifier`               | `open-educoder problems list`                                                                                 |
 | problem `source` ID                | `open-educoder problems sources`                                                                              |
 | problem `workspace`                | `open-educoder problems start IDENTIFIER`                                                                     |
@@ -196,18 +196,48 @@ VISUAL='code --wait' open-educoder assignments labs edit COURSE_ID ASSIGNMENT_ID
 
 ### Exams
 
-| Command                                                                 | Purpose                                                            |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `open-educoder exams list COURSE_ID`                                    | List exams in a course and show exam IDs.                          |
-| `open-educoder exams info COURSE_ID EXAM_ID`                            | Show current exam session state.                                   |
-| `open-educoder exams start COURSE_ID EXAM_ID`                           | Start or resume an exam attempt.                                   |
-| `open-educoder exams show COURSE_ID EXAM_ID`                            | Show question IDs, types, scores, choices, and current selections. |
-| `open-educoder exams show COURSE_ID EXAM_ID --with-choice-content`      | Include full choice text.                                          |
-| `open-educoder exams answer single QUESTION_ID CHOICE_ID`               | Save one single-choice answer.                                     |
-| `open-educoder exams answer multiple QUESTION_ID CHOICE_ID1,CHOICE_ID2` | Save one multiple-choice answer.                                   |
-| `open-educoder exams answer blanks QUESTION_ID ANSWER1 ANSWER2`         | Save ordered blank answers.                                        |
-| `open-educoder exams answer text QUESTION_ID "TEXT"`                    | Save one free-text answer.                                         |
-| `open-educoder exams submit COURSE_ID EXAM_ID`                          | Submit the current exam attempt with saved answers.                |
+| Command                                                                               | Purpose                                                                                                                         |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `open-educoder exams list COURSE_ID`                                                  | List exams in a course and show exam IDs.                                                                                       |
+| `open-educoder exams info COURSE_ID EXAM_ID`                                          | Show current exam session state.                                                                                                |
+| `open-educoder exams start COURSE_ID EXAM_ID`                                         | Start or resume an attempt online. May start the timer.                                                                         |
+| `open-educoder exams show COURSE_ID EXAM_ID --snapshot FILE`                          | Read questions offline and detect program templates. Add `--with-choice-content` for choices or `--templates FILE` to override. |
+| `open-educoder exams draft EXAM_ID QUESTION_ID --snapshot FILE --stdin --out NEWFILE` | Create and read back a new local program draft.                                                                                 |
+| `open-educoder exams verify EXAM_ID QUESTION_ID --snapshot FILE --draft FILE`         | Compare a draft with the specified snapshot, blank by blank.                                                                    |
+| `open-educoder exams answer single QUESTION_ID CHOICE_ID`                             | Save one single-choice answer.                                                                                                  |
+| `open-educoder exams answer multiple QUESTION_ID CHOICE_ID1,CHOICE_ID2`               | Save one multiple-choice answer.                                                                                                |
+| `open-educoder exams answer blanks QUESTION_ID ANSWER1 ANSWER2`                       | Send ordinary blank answers online, one request per position. Not for type 8.                                                   |
+| `open-educoder exams answer text QUESTION_ID "TEXT"`                                  | Save one free-text answer.                                                                                                      |
+| `open-educoder exams submit COURSE_ID EXAM_ID`                                        | Submit the entire exam with answers already saved online.                                                                       |
+
+`show`, `draft`, and `verify` require an **existing** `exams start --json` snapshot. They never start an exam, fetch login information, change online answers, evaluate code, or submit. The snapshot is decoded output, not the original response. It must identify the exam and contain questions; it cannot verify `COURSE_ID`. Keep snapshots and drafts private.
+
+`start` and `submit` warn on stderr even with `--json`. Do not run `start` just to inspect questions. Exam attachment discovery still requires explicit authorization via `--allow-start` and may start the timer. `answer` writes online and may replace existing answers. No online save or evaluation protocol is assumed for program blanks.
+
+#### Offline program blanks (type 8)
+
+Example for a fictional two-blank question in an existing `exam.json`:
+
+```bash
+open-educoder exams show DEMO 42 --snapshot exam.json
+open-educoder exams show DEMO 42 --snapshot exam.json --templates templates.json
+printf '%s\n' '["  first", ""]' | open-educoder exams draft 42 801 --snapshot exam.json --stdin --out draft.json
+open-educoder exams verify 42 801 --snapshot exam.json --draft draft.json --json
+```
+
+For type 8 questions, `show` decodes the snapshot's `code` field as Base64-encoded UTF-8 and splits it at each `@▁@` marker (U+2581 between two `@` signs). The marker count must match `multi_count`. Invalid encoding or a count mismatch leaves the template missing rather than guessing from the title.
+
+If `code` is absent or null, `show` checks `question_title` for one fenced Markdown block, a simple HTML `<pre>` or `<code>` block, or plain code such as `call(____, ____);`. Title detection accepts standalone runs of at least three underscores or consecutive `[[1]]`, `[[2]]`, … markers matching `multi_count`. Multiple blocks, mixed markers and inconsistent numbering are not inferred. For older snapshots missing both sources, supply `--templates`.
+
+Optional `templates.json` overrides detection only for the questions listed:
+
+```json
+{ "examId": 42, "templates": [{ "questionId": 801, "segments": ["call(", ", ", ");\n"] }] }
+```
+
+Supply each program question at most once, with exactly N+1 strings for N blanks. The CLI inserts `[[1]]` through `[[N]]` between segments. `show --json` keeps the original `title` and reports `program.templateSource` (`snapshot`, `local` or `missing`), `segments` and `blanks`. Without a recognized template, `segments` is `null` and the blank count and available answers remain visible. A missing answer is `null`, not `""`. The local blank count limit is 10,000.
+
+`draft` expects exactly N JSON strings, preserves whitespace and line endings, and never overwrites an existing file. Its file contains `examId`, `questionId`, and `answers`. `source: local` compares the new file with stdin. `verify` uses `source: snapshot`: strings follow array order; objects use one-based `choice_id`. Mixed formats, duplicate positions and out-of-range positions cannot be verified. Each blank reports `match`, `missing`, or `mismatch`. Check `matched` for an exact match across all blanks. Neither result confirms anything on the server.
 
 ### Problems
 
@@ -253,7 +283,7 @@ courses: command c, list l, info i, modules m
 assignments: command a, list l, common c, labs b
 assignments common: list l, info i, work w, draft n, members u, comments q, settings g, redo-logs d
 assignments labs: list l, challenges k, task t, learning g, repository f, content c, passed a, edit D, save S, reset R, prune V, evaluate E, status s, logs o, commit C, pull P, remaining-time m, ssh r
-exams: command e, list l, info i, start S, show H, submit U, answer A, single S, multiple M, blanks B, text T
+exams: command e, list l, info i, start S, show H, draft d, verify v, submit U, answer A, single S, multiple M, blanks B, text T
 problems: command p, list l, disciplines d, sources o, start S, info i, code c, debug D, submit U, records r
 ```
 
@@ -263,7 +293,9 @@ Examples:
 open-educoder c l
 open-educoder a l COURSE_ID --type lab
 open-educoder a b content COURSE_ID ASSIGNMENT_ID case1/code.sh
-open-educoder e H COURSE_ID EXAM_ID --with-choice-content
+open-educoder e H COURSE_ID EXAM_ID --snapshot exam.json --with-choice-content
+open-educoder e d EXAM_ID QUESTION_ID --snapshot exam.json --stdin --out draft.json < answers.json
+open-educoder e v EXAM_ID QUESTION_ID --snapshot exam.json --draft draft.json
 open-educoder p l --source 2906 --source 2945
 ```
 
